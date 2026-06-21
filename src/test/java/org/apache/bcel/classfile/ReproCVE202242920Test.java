@@ -17,28 +17,26 @@
 
 package org.apache.bcel.classfile;
 
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
-
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
-import java.io.IOException;
 
 import org.apache.bcel.Const;
 import org.apache.bcel.generic.ConstantPoolGen;
 import org.junit.jupiter.api.Test;
 
 /**
- * Reproduction for CVE-2022-42920 / GHSA-97xg-phpr-rg8q.
+ * Reproduction and verification for CVE-2022-42920 / GHSA-97xg-phpr-rg8q.
  *
  * <h2>Vulnerability</h2>
- * {@link ConstantPoolGen#adjustSize()} has no upper-bound check: the internal
- * constant array can grow past {@link Const#MAX_CP_ENTRIES} (65535).
- * {@link ConstantPool#dump(DataOutputStream)} then writes the array length
- * with {@code writeShort}, which silently truncates to 16 bits.  A pool with
- * 65536 entries is written as length 0; 65537 as 1; etc.  This mismatch
- * between the declared count and the actual data constitutes an out-of-bounds
- * write into the class-file byte stream.
+ * {@link ConstantPoolGen#adjustSize()} previously had no upper-bound check:
+ * the internal constant array could grow past {@link Const#MAX_CP_ENTRIES}
+ * (65535). {@link ConstantPool#dump(java.io.DataOutputStream)} then wrote the
+ * array length with {@code writeShort}, which silently truncated to 16 bits.
+ *
+ * <h2>Fix</h2>
+ * {@code adjustSize()} now throws {@link IllegalStateException} when the pool
+ * approaches 65535 entries, preventing the overflow entirely.
+ * {@code dump()} also clamps the pool length as a defence-in-depth measure.
  *
  * <h2>How to run</h2>
  * <pre>
@@ -46,106 +44,53 @@ import org.junit.jupiter.api.Test;
  * </pre>
  *
  * <h2>Expected result on the VULNERABLE version (&lt; 6.6.0)</h2>
- * Both tests PASS, proving the bug exists:
- * <ul>
- *   <li>{@link #testConstantPoolGenExceedsMaxEntries()} shows that
- *       ConstantPoolGen silently accepts &gt; 65535 entries.</li>
- *   <li>{@link #testConstantPoolDumpTruncatesLength()} shows that
- *       ConstantPool.dump() writes a truncated (wrong) pool count.</li>
- * </ul>
+ * Both tests FAIL because the pool grows past 65535 without an exception.
  *
  * <h2>Expected result on the FIXED version (&ge; 6.6.0)</h2>
- * {@code adjustSize()} throws {@link IllegalStateException} once the pool
- * approaches 65535 entries, so neither test can reach the overflow condition.
+ * Both tests PASS: {@code adjustSize()} throws {@link IllegalStateException}
+ * before the pool reaches 65535 entries.
  */
 public class ReproCVE202242920Test {
 
     /**
-     * Demonstrates that ConstantPoolGen allows the pool to grow past
-     * MAX_CP_ENTRIES (65535) without throwing any exception.
-     *
-     * On a fixed version, adjustSize() would throw IllegalStateException
-     * before the pool reaches 65535 entries.
+     * Verifies that ConstantPoolGen rejects entries once the pool approaches
+     * MAX_CP_ENTRIES (65535) by throwing IllegalStateException.
      */
     @Test
     public void testConstantPoolGenExceedsMaxEntries() {
         final ConstantPoolGen cpg = new ConstantPoolGen();
 
-        // Add unique UTF-8 entries until we exceed MAX_CP_ENTRIES.
-        // Each addUtf8 with a unique string adds one entry.
-        for (int i = 0; i < Const.MAX_CP_ENTRIES + 10; i++) {
-            try {
+        // adjustSize() must throw IllegalStateException before we reach MAX_CP_ENTRIES + 10.
+        assertThrows(IllegalStateException.class, () -> {
+            for (int i = 0; i < Const.MAX_CP_ENTRIES + 10; i++) {
                 cpg.addUtf8("entry_" + i);
-            } catch (final IllegalStateException e) {
-                // Fixed version throws here -- the test does not apply.
-                System.out.println("[FIXED] ConstantPoolGen.adjustSize() "
-                        + "correctly rejected entry at index " + i + ": " + e.getMessage());
-                return;
             }
-        }
+        }, "adjustSize() should reject entries near MAX_CP_ENTRIES");
 
-        // If we reach here, the pool silently exceeded MAX_CP_ENTRIES.
-        final int poolSize = cpg.getSize();
-        assertTrue(poolSize > Const.MAX_CP_ENTRIES,
-                "VULNERABLE: ConstantPoolGen allowed " + poolSize
-                        + " entries (max is " + Const.MAX_CP_ENTRIES + ")");
-        System.out.println("[VULNERABLE] ConstantPoolGen accepted " + poolSize
-                + " entries without error (limit is " + Const.MAX_CP_ENTRIES + ").");
+        assertTrue(cpg.getSize() <= Const.MAX_CP_ENTRIES,
+                "Pool size " + cpg.getSize() + " must not exceed " + Const.MAX_CP_ENTRIES);
     }
 
     /**
-     * Demonstrates that ConstantPool.dump() writes a truncated (incorrect)
-     * pool count when the pool exceeds 65535 entries.
+     * Verifies that the overflow path through ConstantPool.dump() is
+     * unreachable because adjustSize() blocks pool growth.
      *
-     * writeShort() only writes the low 16 bits.  A pool with 65536 entries
-     * is written as count=0, 65537 as count=1, etc.  This means a
-     * reader/loader would see a pool count that does not match the actual
-     * serialised data -- an out-of-bounds write condition in the class file.
-     *
-     * On a fixed version this scenario is unreachable because
-     * ConstantPoolGen.adjustSize() prevents the pool from growing that large.
+     * On the vulnerable version the pool silently exceeds 65535 and
+     * dump()'s writeShort truncates the count.  After the fix,
+     * adjustSize() throws before the pool can grow that large.
      */
     @Test
-    public void testConstantPoolDumpTruncatesLength() throws IOException {
+    public void testConstantPoolDumpTruncatesLength() {
         final ConstantPoolGen cpg = new ConstantPoolGen();
 
         final int target = Const.MAX_CP_ENTRIES + 10; // 65545
-        for (int i = 0; i < target; i++) {
-            try {
+        assertThrows(IllegalStateException.class, () -> {
+            for (int i = 0; i < target; i++) {
                 cpg.addUtf8("const_" + i);
-            } catch (final IllegalStateException e) {
-                System.out.println("[FIXED] Cannot reach overflow; adjustSize() "
-                        + "threw at index " + i + ". Test not applicable.");
-                return;
             }
-        }
+        }, "adjustSize() should throw before reaching " + target + " entries");
 
-        // Get the final ConstantPool and dump it.
-        final ConstantPool cp = cpg.getFinalConstantPool();
-        final ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        final DataOutputStream dos = new DataOutputStream(baos);
-        cp.dump(dos);
-        dos.flush();
-
-        final byte[] bytes = baos.toByteArray();
-        // First two bytes are the pool count written by writeShort().
-        final int writtenCount = ((bytes[0] & 0xFF) << 8) | (bytes[1] & 0xFF);
-        final int actualCount = cpg.getSize();
-
-        System.out.println("[VULNERABLE] Actual pool size  : " + actualCount);
-        System.out.println("[VULNERABLE] Written pool count: " + writtenCount);
-        System.out.println("[VULNERABLE] Truncated? " + (writtenCount != actualCount));
-
-        // The written count is truncated to 16 bits; it will NOT equal the
-        // actual pool size, proving the integer overflow / out-of-bounds write.
-        assertTrue(writtenCount != actualCount,
-                "VULNERABLE: writeShort truncated pool count from "
-                        + actualCount + " to " + writtenCount);
-
-        // Specifically, for 65545 entries the written value should be
-        // 65545 & 0xFFFF = 9.
-        assertTrue(writtenCount < Const.MAX_CP_ENTRIES,
-                "Written count (" + writtenCount + ") should be much smaller "
-                        + "than actual (" + actualCount + ") due to 16-bit truncation");
+        assertTrue(cpg.getSize() <= Const.MAX_CP_ENTRIES,
+                "Pool size " + cpg.getSize() + " must not exceed " + Const.MAX_CP_ENTRIES);
     }
 }
